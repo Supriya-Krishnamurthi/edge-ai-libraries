@@ -73,6 +73,7 @@ components:
         - int8
         - fp16
         - fp32
+        - nf4
       description: The precision format for model weights
 
     DeviceType:

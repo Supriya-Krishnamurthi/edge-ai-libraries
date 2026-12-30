@@ -285,7 +285,7 @@ Download service hub.
 
 | Field              | Type    | Required | Description                                                       |
 | ------------------ | ------- | -------- | ----------------------------------------------------------------- |
-| `precision`        | string  | no       | Weight precision: `int4`, `int8`, `fp16`, `fp32` (default `int8`) |
+| `precision`        | string  | no       | Weight precision: `int4`, `int8`, `fp16`, `fp32`, `nf4` (default `int8` on CPU and GPU; required on NPU unless the `OpenVINO/*` name carries it). See [OpenVINO device and precision rules](get-started.md#openvino-device-and-precision-rules) |
 | `device`           | string  | no       | Target device: `CPU`, `GPU`, `NPU`, or `HETERO:GPU,CPU` (default `CPU`) |
 | `cache_size`       | int     | no       | Cache size for model optimization                                 |
 | `quantize`         | string  | no       | Ultralytics quantization dataset for INT8 export                  |

@@ -64,7 +64,7 @@ class ModelPrecision(str, Enum):
     INT8 = "int8"
     FP16 = "fp16"
     FP32 = "fp32"
-
+    NF4 = "nf4"
 
 class DeviceType(str, Enum):
     CPU = "CPU"
@@ -137,7 +137,7 @@ class OpenVINOOptimizationConfig(BaseModel):
     # Core parameters (common to all export tasks)
     precision: Optional[ModelPrecision] = Field(
         None,
-        description="Weight format (int4, int8, fp16, fp32). Maps to export_model.py: --weight-format"
+        description="Weight format (int4, int8, fp16, fp32, nf4). Maps to export_model.py: --weight-format"
     )
     device: Optional[DeviceValue] = Field(
         None,

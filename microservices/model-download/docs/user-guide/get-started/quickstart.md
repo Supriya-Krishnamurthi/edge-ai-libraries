@@ -75,7 +75,7 @@ curl -sSLO https://raw.githubusercontent.com/open-edge-platform/edge-ai-librarie
 | `--type <type>` | Model type: `llm`, `vlm`, `embeddings`, `rerank`, `vision`, `3d-pose`, `rppg`, `ai-ecg` | No |
 | `--revision <rev>` | Branch, tag, or commit hash | No |
 | `--is-ovms` | Convert to OpenVINO format after downloading | No |
-| `--precision <prec>` | Weight precision: `int4`, `int8`, `fp16`, `fp32` (default: `int8`) | No |
+| `--precision <prec>` | Weight precision: `int4`, `int8`, `fp16`, `fp32`, `nf4` (default: `int8` on CPU and GPU; required on NPU) | No |
 | `--device <dev>` | Target device: `CPU`, `GPU`, `NPU`, or `HETERO:<dev>[,<dev>...]` for heterogeneous execution, e.g. `HETERO:GPU,CPU` (default: `CPU`) | No |
 | `--cache-size <gb>` | KV cache size in GB (for LLM/VLM conversion) | No |
 | `--download-path <path>` | Sub-directory under models dir for downloads | No |

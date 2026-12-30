@@ -10,11 +10,22 @@ from typing import Dict, Any, Optional, List
 from src.core.interfaces import ModelDownloadPlugin, DownloadTask, PluginConfigKey
 from src.core.plugin_venv import get_plugin_venv_python, get_plugin_venv_env, build_venv_command
 from src.api.models import OPENVINO_EXPORT_PARAMS, EXPORT_TYPE_PARAMS
+from src.utils.helper import (
+    NPU_REPO_MARKERS,
+    PrecisionDeviceError,
+    describe_precision_source,
+    has_npu_repo_markers,
+    is_npu_device,
+    resolve_precision,
+    scrub,
+)
 from src.utils.logging import logger
 
 # Default OVMS release tag for export_model.py script
 OVMS_RELEASE_TAG = os.getenv("OVMS_RELEASE_TAG", "v2026.0")
-INTERNAL_CONFIG_PARAMS = frozenset({"resolved_config", "_active_processes", "_model_download_dir"})
+INTERNAL_CONFIG_PARAMS = frozenset(
+    {"resolved_config", "_active_processes", "_model_download_dir", "_precision_source"}
+)
 
 # Graph templates for OVMS serving configuration (aligned with export_model.py)
 TEXT_GENERATION_GRAPH_TEMPLATE = """# OVMS_GRAPH_QUEUE_MAX_SIZE: AUTO
@@ -236,21 +247,25 @@ class OpenVINOConverter(ModelDownloadPlugin):
         weight_format: str,
         hf_token: Optional[str] = None,
         target_device: Optional[str] = None,
+        skip_reasons: Optional[List[str]] = None,
     ) -> Optional[str]:
         """
         Search the OpenVINO organization on HuggingFace for a pre-converted model
         matching the requested model name and precision.
 
-        Models optimized for NPU contain the substring "cw" in the repo name
+        Repos published for NPU carry a marker token (see NPU_REPO_MARKERS) in
+        the repo name, for example "cw", "gq" or "nf4"
         (see https://huggingface.co/collections/OpenVINO/llms-optimized-for-npu).
-        When target_device is "NPU", only "cw" variants are matched.
-        For other devices, "cw" variants are excluded.
+        When target_device is "NPU", only marked repos are matched. For other
+        devices, marked repos are excluded.
 
         Args:
             model_name: Source model identifier (e.g., "meta-llama/Llama-3.1-8B")
             weight_format: Precision format (e.g., "int4", "int8", "fp16")
             hf_token: Optional HuggingFace API token
             target_device: Target inference device (e.g., "NPU", "CPU", "GPU")
+            skip_reasons: Optional list that receives the reason when no repo is
+                returned, so callers can report why pull mode was not used
 
         Returns:
             The repo_id of the matching pre-converted model, or None if not found
@@ -261,7 +276,7 @@ class OpenVINOConverter(ModelDownloadPlugin):
             # Extract the short model name (part after the slash, or the full name)
             short_name = model_name.split("/")[-1] if "/" in model_name else model_name
 
-            is_npu = target_device and target_device.upper() == "NPU"
+            is_npu = is_npu_device(target_device)
             logger.info(
                 f"Searching OpenVINO org for pre-converted model: "
                 f"model={short_name}, precision={weight_format}, "
@@ -276,38 +291,61 @@ class OpenVINOConverter(ModelDownloadPlugin):
 
             # Filter results by precision in the repo name
             weight_format_lower = weight_format.lower()
+            candidates: List[str] = []
             for model_info in models:
                 repo_name = model_info.id.lower()
                 # Match: repo contains the model short name and the precision
-                if (
+                if not (
                     short_name.lower() in repo_name
                     and weight_format_lower in repo_name
                 ):
-                    # NPU-optimized models have "cw" in their repo name
-                    has_cw = "cw" in repo_name
-                    if is_npu and not has_cw:
-                        # Skip non-NPU variants when targeting NPU
-                        continue
-                    if not is_npu and has_cw:
-                        # Skip NPU-optimized variants when not targeting NPU
-                        continue
-                    logger.info(
-                        f"Found pre-converted model: {model_info.id}"
-                    )
+                    continue
+                marked = has_npu_repo_markers(model_info.id)
+                if is_npu != marked:
+                    # NPU needs a marker; other devices must not have one
+                    continue
+                if repo_name == model_name.lower():
+                    logger.info(f"Found pre-converted model: {model_info.id}")
                     return model_info.id
+                candidates.append(model_info.id)
+
+            if candidates:
+                if is_npu:
+                    # Prefer markers in the order of NPU_REPO_MARKERS
+                    def marker_rank(repo: str) -> int:
+                        short = repo.rsplit("/", 1)[-1].lower()
+                        tokens = short.replace("_", "-").split("-")
+                        return min(
+                            (i for i, m in enumerate(NPU_REPO_MARKERS) if m in tokens),
+                            default=len(NPU_REPO_MARKERS),
+                        )
+
+                    candidates.sort(key=marker_rank)
+                logger.info(f"Found pre-converted model: {candidates[0]}")
+                return candidates[0]
 
             logger.info(
                 f"No pre-converted model found for {model_name} "
                 f"with precision {weight_format} "
                 f"(device={target_device}) in OpenVINO org"
             )
+            if skip_reasons is not None:
+                skip_reasons.append(
+                    f"no pre-converted repo found in the OpenVINO organization for "
+                    f"'{model_name}' (precision '{weight_format}', device '{target_device}')"
+                )
             return None
 
         except Exception as e:
+            reason = scrub(str(e), hf_token)
             logger.warning(
-                f"Failed to search for pre-converted models: {str(e)}. "
+                f"Failed to search for pre-converted models: {reason}. "
                 f"Falling back to conversion."
             )
+            if skip_reasons is not None:
+                skip_reasons.append(
+                    f"searching the OpenVINO organization on Hugging Face failed: {reason}"
+                )
             return None
 
     def _try_pull_preconverted(
@@ -317,6 +355,7 @@ class OpenVINOConverter(ModelDownloadPlugin):
         output_dir: str,
         hf_token: Optional[str] = None,
         target_device: Optional[str] = None,
+        skip_reasons: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Attempt to pull a pre-converted OpenVINO model from HuggingFace.
@@ -327,6 +366,8 @@ class OpenVINOConverter(ModelDownloadPlugin):
             output_dir: Directory to download the model to
             hf_token: Optional HuggingFace API token
             target_device: Target inference device (e.g., "NPU", "CPU", "GPU")
+            skip_reasons: Optional list that receives the reason when pull mode
+                is not used
 
         Returns:
             Dictionary with download result if successful, or None if no match found
@@ -336,10 +377,18 @@ class OpenVINOConverter(ModelDownloadPlugin):
             weight_format=weight_format,
             hf_token=hf_token,
             target_device=target_device,
+            skip_reasons=skip_reasons,
         )
 
         if repo_id is None:
             return None
+
+        if is_npu_device(target_device):
+            logger.info(
+                f"Pulling NPU pre-converted repo {repo_id}. Model card: "
+                f"https://huggingface.co/{repo_id}. NPU repos need a compatible "
+                f"NPU driver and OpenVINO runtime; check the model card."
+            )
 
         try:
             from huggingface_hub import snapshot_download
@@ -370,10 +419,13 @@ class OpenVINOConverter(ModelDownloadPlugin):
             }
 
         except Exception as e:
+            reason = scrub(str(e), hf_token)
             logger.warning(
-                f"Failed to pull pre-converted model {repo_id}: {str(e)}. "
+                f"Failed to pull pre-converted model {repo_id}: {reason}. "
                 f"Falling back to conversion."
             )
+            if skip_reasons is not None:
+                skip_reasons.append(f"download of '{repo_id}' failed: {reason}")
             return None
 
     def _generate_serving_configs(
@@ -603,12 +655,23 @@ class OpenVINOConverter(ModelDownloadPlugin):
         if no pre-converted model is found.
         """        
         # Extract core parameters using helper (supports multiple sources)
-        weight_format = (
-            kwargs.get("precision") or kwargs.get("weight-format") or "int8"
-        )
+        requested_precision = kwargs.get("precision") or kwargs.get("weight-format")
         target_device = (
             kwargs.get("device") or kwargs.get("target_device") or "CPU"
         )
+        precision_source = kwargs.get("_precision_source")
+        if precision_source and requested_precision:
+            # Already resolved and validated by the submission layer.
+            weight_format = self._convert_value_to_string(requested_precision).lower()
+        else:
+            # Direct callers: apply the same device and precision rules.
+            try:
+                weight_format, precision_source = resolve_precision(
+                    model_name, target_device, requested_precision
+                )
+            except PrecisionDeviceError as error:
+                raise RuntimeError(str(error)) from error
+        precision_note = describe_precision_source(weight_format, precision_source)
         cache_size = kwargs.get("cache_size", kwargs.get("cache", None))
         
         # Extract model metadata. Per-request override wins over the env
@@ -625,12 +688,14 @@ class OpenVINOConverter(ModelDownloadPlugin):
 
         # --- Pull Mode: Try to find and download a pre-converted model first ---
         logger.info(f"Attempting pull mode for model: {model_name}, precision: {weight_format}, device: {target_device}")
+        skip_reasons: List[str] = []
         pull_result = self._try_pull_preconverted(
             model_name=model_name,
-            weight_format=weight_format or "int8",
+            weight_format=weight_format,
             output_dir=output_dir,
             hf_token=huggingface_token,
             target_device=target_device,
+            skip_reasons=skip_reasons,
         )
 
         if pull_result is not None:
@@ -667,10 +732,18 @@ class OpenVINOConverter(ModelDownloadPlugin):
                 "success": True,
                 "mode": "pull",
                 "pulled_from": pull_result["repo_id"],
-                "message": f"Model successfully pulled from pre-converted repo: {pull_result['repo_id']}."
+                "precision_source": precision_source,
+                "message": (
+                    f"Model successfully pulled from pre-converted repo: "
+                    f"{pull_result['repo_id']}. {precision_note}"
+                ),
             }
 
-        logger.info(f"Pull mode did not find a match. Proceeding with conversion for {model_name}.")
+        pull_skipped_reason = "; ".join(skip_reasons) if skip_reasons else None
+        logger.info(
+            f"Pull mode did not find a match. Proceeding with conversion for "
+            f"{model_name}. Reason: {pull_skipped_reason}"
+        )
         # --- End Pull Mode ---
         
         # Always use flat config structure for export, passthrough all config params
@@ -682,16 +755,9 @@ class OpenVINOConverter(ModelDownloadPlugin):
         logger.info(f"Using flat config structure: {list(config_for_export.keys())}")
         logger.info(f"Extracted parameters - precision: {weight_format}, device: {target_device}, cache_size: {cache_size}")
         
-        # Handle NPU special cases
-        if str(target_device).upper() == "NPU":
-            logger.warning("NPU target device selected. Only 'int4' weight format is supported for NPU. Overriding weight_format to 'int4'.")
-            weight_format = "int4"
-            config_for_export["precision"] = "int4"
-            if model_type != "llm" and model_type != "vlm":
-                raise RuntimeError("NPU target device is only supported for 'llm' and 'vlm' model types.")
-            if output_dir.endswith("/fp16") or output_dir.endswith("/int8") or output_dir.endswith("/int4"):
-                output_dir = output_dir.rsplit("/", 1)[0] + "/int4"
-        
+        if is_npu_device(target_device) and model_type not in ("llm", "vlm"):
+            raise RuntimeError("NPU target device is only supported for 'llm' and 'vlm' model types.")
+
         try:
             # Perform the conversion
             result = self.convert_to_ovms_format(
@@ -713,7 +779,9 @@ class OpenVINOConverter(ModelDownloadPlugin):
             
             # Check the result of conversion
             if result["returncode"] != 0:
-                raise RuntimeError(f"Model conversion failed due to {result['stderr']}! Also, check if the model is compatible to be converted with OpenVINO and the configuration provided.")
+                stderr = (result.get("stderr") or "").strip()
+                detail = stderr or "no error output captured, see service logs"
+                raise RuntimeError(f"Model conversion failed due to {detail}! Also, check if the model is compatible to be converted with OpenVINO and the configuration provided.")
             
             # Build response config - only include parameters that were in the original request
             response_config = {}
@@ -734,11 +802,17 @@ class OpenVINOConverter(ModelDownloadPlugin):
                 "config": response_config,
                 "success": True,
                 "mode": "convert",
-                "message": "Model successfully converted to OVMS format."
+                "precision_source": precision_source,
+                "pull_skipped_reason": pull_skipped_reason,
+                "message": f"Model successfully converted to OVMS format. {precision_note}",
             }
         except Exception as e:
-            logger.error(f"Failed to convert model to OVMS format: {str(e)}")
-            raise RuntimeError(f"Failed to convert model to OVMS format: {str(e)}")
+            message = f"Failed to convert model to OVMS format: {str(e)}"
+            if pull_skipped_reason:
+                message = f"Pre-converted pull not used: {pull_skipped_reason}. {message}"
+            message = f"{message} {precision_note.replace('Precision ', 'Precision used: ', 1)}"
+            logger.error(message)
+            raise RuntimeError(message)
             
     async def download(self, model_name: str, output_dir: str, **kwargs) -> Dict[str, Any]:
         """

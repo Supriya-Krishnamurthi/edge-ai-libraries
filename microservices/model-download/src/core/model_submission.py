@@ -11,6 +11,7 @@ from typing import Any
 from src.api.models import ModelDownloadRequest, ModelHub
 from src.core.model_manager import ModelManager
 from src.core.plugin_registry import PluginRegistry
+from src.utils.helper import PrecisionDeviceError, resolve_precision
 from src.utils.logging import logger
 
 
@@ -195,16 +196,15 @@ async def submit_models(
             extra_kwargs["token"] = hf_token
             config = model.config.model_dump() if model.config else {}
             config["device"] = config.get("device") or config.get("target_device") or "CPU"
-            config["precision"] = (
-                config.get("weight-format") or config.get("precision") or "int8"
-            ).lower()
-
-            if config["device"].upper() == "NPU":
-                logger.warning(
-                    "NPU target device selected. Only 'int4' weight format is supported "
-                    "for NPU. Overriding weight_format to 'int4'."
+            try:
+                config["precision"], precision_source = resolve_precision(
+                    model.name,
+                    config["device"],
+                    config.get("weight-format") or config.get("precision"),
                 )
-                config["precision"] = "int4"
+            except PrecisionDeviceError as error:
+                raise ModelSubmissionError(str(error)) from error
+            config["_precision_source"] = precision_source
 
             # Create a unique output directory for the converted model.
             # HETERO devices contain ':' and ',' which are hostile in paths,

@@ -11,9 +11,9 @@ The Model Download is a microservice that downloads models from multiple hubs as
 - Downloads models from Hugging Face, Ollama, Geti software, Ultralytics, Pipeline Zoo Models, Open Model Zoo (OMZ), remote URL, and HLS hubs
 - Lists available models from supported hubs before download
 - Converts Hugging Face models to OpenVINO model server format
-- Supports multiple model precisions (INT4, INT8, FP16, and FP32)
+- Supports multiple model precisions (INT4, INT8, FP16, FP32, and NF4)
 - Supports various device targets (CPU, GPU, and NPU), including heterogeneous execution via `HETERO:<dev>[,<dev>...]` (e.g. `HETERO:GPU,CPU`)
-- OpenVINO plugin supports NPU model conversion exclusively in INT4 precision.
+- OpenVINO plugin validates device and precision requests up front. See [OpenVINO device and precision rules](#openvino-device-and-precision-rules).
 - Models supported for health AI suites(AI-ECG, rPPG and 3D Pose) with HLS plugin.
 - Supports parallel download
 - Supports configurable model caching
@@ -378,6 +378,36 @@ curl -X POST "http://<host-ip>:8200/api/v1/models/download?download_path=ovms_mo
 > - Unknown parameters keep their original spelling (underscores included) and are forwarded as `--<param_name>`, so options such as `reasoning_parser`, `tool_parser` etc.
 > - Boolean flags are emitted only when they evaluate to true. Leave them unset or false to skip the corresponding CLI switch.
 > - Hugging Face authentication is still required for OVMS exports; provide `HUGGINGFACEHUB_API_TOKEN` (or pass the token via the API) before invoking these parameters.
+
+#### OpenVINO device and precision rules
+
+Before an OpenVINO job is created, the service checks the requested `device` and `precision`.
+Invalid combinations are rejected with HTTP 400 and an explanatory message.
+
+**Pre-converted `OpenVINO/*` repos.** Pre-converted repos in the `OpenVINO` Hugging Face
+organization cannot be re-quantized, so the device and precision must match the repo name.
+
+- NPU repos carry a marker token in the name: `cw`, `gq`, or `nf4` (for example `OpenVINO/Qwen3-8B-int4-cw-ov`). Requesting NPU needs a marker. Requesting CPU or GPU must not use a marked repo. `HETERO` devices count as non-NPU.
+- If `precision` is passed, it must equal the precision token in the repo name (for example `int4`).
+- If `precision` is omitted, the precision in the repo name is used. If the name has no precision token, CPU and GPU use `int8`, and NPU requires `precision`.
+
+**Regular model names.**
+
+| Device | `precision` passed | `precision` omitted |
+|---|---|---|
+| CPU, GPU | Used as given | `int8` |
+| NPU | Must be `int4` or `nf4` | Error. NPU has no default precision. |
+
+The output folder uses the precision that is applied, for example
+`openvino_models/cpu/int4/`. The job result reports where it came from in `precision_source`
+(`requested`, `repo_name`, or `default`) and, when a pre-converted repo was not used, why in
+`pull_skipped_reason`.
+
+> [!NOTE]
+>
+> - A default `int4` conversion of a regular model is not NPU-specific. For NPU-optimized weights, choose an `OpenVINO/*` repo with a marker. Extra quantization options can be passed through `extra_quantization_params`.
+> - Names with no precision token, or with several different ones, skip the precision check. A few repos fall into this group.
+> - The service checks repo names only. Whether a marked repo runs on the NPU also depends on your NPU driver and OpenVINO runtime; see the model card.
 
 **Download a Geti™ model:**
 
