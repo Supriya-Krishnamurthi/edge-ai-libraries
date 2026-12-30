@@ -172,7 +172,7 @@ def repo_precision(repo: str) -> str | None:
     return next(iter(found)) if len(found) == 1 else None
 
 
-def check_repo_device(repo: str, device) -> str | None:
+def repo_device_mismatch_reason(repo: str, device) -> str | None:
     """Return the reason a pre-converted repo does not fit the device, or None."""
     marked = has_npu_repo_markers(repo)
     markers = ", ".join(NPU_REPO_MARKERS)
@@ -197,12 +197,11 @@ def resolve_precision(model_name: str, device, requested) -> tuple[str, str]:
     'default'. Raises PrecisionDeviceError for invalid combinations.
     """
     npu = is_npu_device(device)
-    is_repo = is_openvino_repo(model_name)
     requested = str(getattr(requested, "value", requested) or "").strip().lower() or None
     token = None
 
-    if is_repo:
-        reason = check_repo_device(model_name, device)
+    if is_openvino_repo(model_name):
+        reason = repo_device_mismatch_reason(model_name, device)
         if reason:
             raise PrecisionDeviceError(reason)
         token = repo_precision(model_name)
